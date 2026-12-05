@@ -7,6 +7,7 @@
 
 - **支援三大平台訂閱配額**：Claude（5h / 7d / Opus / Sonnet / Extra Credits）、ChatGPT Codex（5h / 7d）、Google Gemini（各模型 24h 配額）
 - **多平台 API Key Token 與美金成本單次聚合監測**：支援綁定 Anthropic Admin API、OpenAI Organization Usage/Costs、OpenRouter Activity 與通用遙測匯入（`POST /api/costs/ingest`），以 SQLite 單次 `GROUP BY`（`O(1)`）呈現 7d/30d/90d 總花費、Input/Output/Cache Tokens、當月預算進度與月底線性預測、純 SVG 每日堆疊趨勢長條圖及「依平台／依模型／依金鑰」展開明細
+  - **同一份帳單只計一次**：Anthropic Admin API、OpenAI Organization API 與 OpenRouter 管理金鑰回的是「整個組織／帳號」的帳，不是單一金鑰的用量。同步時會向上游確認金鑰所屬的組織／帳號，同一個計費主體綁了幾把金鑰都只計一次（帳記在最早綁定的那把金鑰底下）；OpenRouter 一般金鑰回的是金鑰自己的用量，照金鑰各自計。同一把金鑰不能重複綁定；上游不回組織 ID 時無法判斷，會各自計。
 - **24h 歷史趨勢 Sparkline 與燃燒率耗盡預測**：SQLite 時序記錄各額度視窗用量變化（內建 30 天自動淘汰與取樣最小間隔防膨脹），自動計算近期燃燒率（`%/hr`）並預測是否會在重置前耗盡（`預計 X 小時後耗盡` / `安全`）
 - **主動式 Discord / Slack / Telegram Webhook 告警**：支援門檻跨越（預設 `75%` 警告／`90%` 嚴重）、月度美金預算門檻（`75%` / `90%` / `100%` 當月去重）、燃燒率飆升耗盡預警與 OAuth `refresh_token` 失效重連通知，具備嚴格 HTTPS SSRF 防護
 - **啟動即檢查 ＋ 過期自動續期（Single-flight Auto-Refresh）**：伺服器啟動時、到期前 5 分鐘與收到 `401` 時自動換發新 Token；內建每組帳號獨立互斥鎖，防止單次旋轉 `refresh_token` 併發衝突

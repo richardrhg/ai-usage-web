@@ -6,13 +6,16 @@ import math
 import time
 from dataclasses import dataclass
 from datetime import date as dt_date, datetime, timedelta, timezone
-from typing import Any, Sequence
+from typing import Any, Awaitable, Callable, Sequence
 
 import httpx
 
 from .alerts import AlertManager
 from .config import Settings
 from .database import (
+    BILLING_SCOPE_ACCOUNT,
+    BILLING_SCOPE_API_KEY,
+    BILLING_SCOPE_ORGANIZATION,
     COST_ORDER_BY_SQL,
     DailyCostRecord,
     Database,
@@ -196,6 +199,131 @@ def _allocate_billed_usd(
             share = round(clean_val * (weights[idx] / total_w), 6)
             remaining = round(remaining - share, 6)
         allocated_costs[(udate, m)] = round(allocated_costs.get((udate, m), 0.0) + share, 6)
+
+
+# ── Billing Scope：帳單屬於「整個組織／帳號」還是「這把金鑰」 ────────────────
+@dataclass(frozen=True)
+class BillingScope:
+    """一把金鑰同步回來的帳單範圍。
+
+    scope 為 organization／account 時，上游回的是整個計費主體的帳，account_id 是那個
+    計費主體在上游的 ID；同一個 account_id 綁了幾把金鑰都只能計一次。
+    account_id 為 None 代表上游沒有回出可辨識的 ID，此時無法判斷是否重複，只能各自計。
+    """
+
+    scope: str
+    account_id: str | None = None
+
+
+def _clean_id(raw: Any) -> str | None:
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+async def resolve_anthropic_billing_scope(
+    api_key: str, http_client: httpx.AsyncClient
+) -> BillingScope:
+    """Anthropic Admin API 的用量與費用報表是組織層級；用 GET /v1/organizations/me 取得組織 ID。"""
+    try:
+        resp = await http_client.get(
+            "https://api.anthropic.com/v1/organizations/me",
+            headers={
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "Accept": "application/json",
+            },
+        )
+        if resp.status_code == 200:
+            payload = resp.json()
+            org_id = _clean_id(payload.get("id")) if isinstance(payload, dict) else None
+            if org_id:
+                return BillingScope(BILLING_SCOPE_ORGANIZATION, org_id)
+    except Exception:
+        pass
+    return BillingScope(BILLING_SCOPE_ORGANIZATION, None)
+
+
+async def resolve_openai_billing_scope(
+    api_key: str, http_client: httpx.AsyncClient
+) -> BillingScope:
+    """OpenAI Organization Usage／Costs API 回的是整個組織的帳。
+
+    先用 GET /v1/organization 取得組織 ID；拿不到時退而用「組織內最早建立的專案 ID」當識別
+    （專案只能封存不能刪除，同一個組織的每把 Admin Key 看到的都是同一個）。
+    """
+    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    try:
+        resp = await http_client.get("https://api.openai.com/v1/organization", headers=headers)
+        if resp.status_code == 200:
+            payload = resp.json()
+            org_id = _clean_id(payload.get("id")) if isinstance(payload, dict) else None
+            if org_id:
+                return BillingScope(BILLING_SCOPE_ORGANIZATION, org_id)
+
+        oldest: tuple[int, str] | None = None
+        after: str | None = None
+        for _ in range(20):
+            params: dict[str, str | int] = {"limit": 100, "include_archived": "true"}
+            if after:
+                params["after"] = after
+            presp = await http_client.get(
+                "https://api.openai.com/v1/organization/projects",
+                headers=headers,
+                params=params,
+            )
+            if presp.status_code != 200:
+                oldest = None
+                break
+            ppayload = presp.json()
+            projects = ppayload.get("data") if isinstance(ppayload, dict) else None
+            if not isinstance(projects, list):
+                oldest = None
+                break
+            for proj in projects:
+                if not isinstance(proj, dict):
+                    continue
+                proj_id = _clean_id(proj.get("id"))
+                if not proj_id:
+                    continue
+                candidate = (int(proj.get("created_at") or 0), proj_id)
+                if oldest is None or candidate < oldest:
+                    oldest = candidate
+            last_id = _clean_id(ppayload.get("last_id"))
+            if not ppayload.get("has_more") or not last_id:
+                break
+            after = last_id
+        if oldest is not None:
+            return BillingScope(BILLING_SCOPE_ORGANIZATION, f"oldest-project:{oldest[1]}")
+    except Exception:
+        pass
+    return BillingScope(BILLING_SCOPE_ORGANIZATION, None)
+
+
+async def resolve_openrouter_billing_scope(
+    api_key: str, http_client: httpx.AsyncClient
+) -> BillingScope:
+    """OpenRouter 的 /activity（管理金鑰）回的是帳號層級的活動紀錄。
+
+    用 GET /api/v1/key 取得擁有這把金鑰的組織（個人帳號則是建立者）與工作區。
+    工作區也算進識別：限定單一工作區的管理金鑰只看得到自己的工作區，不同工作區不能互相抵銷。
+    """
+    try:
+        resp = await http_client.get(
+            "https://openrouter.ai/api/v1/key",
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        )
+        if resp.status_code == 200:
+            payload = resp.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, dict):
+                org_id = _clean_id(data.get("organization_id"))
+                user_id = _clean_id(data.get("creator_user_id"))
+                owner = f"org:{org_id}" if org_id else f"user:{user_id}" if user_id else None
+                if owner:
+                    workspace = _clean_id(data.get("workspace_id")) or "-"
+                    return BillingScope(BILLING_SCOPE_ACCOUNT, f"{owner}|workspace:{workspace}")
+    except Exception:
+        pass
+    return BillingScope(BILLING_SCOPE_ACCOUNT, None)
 
 
 async def sync_anthropic_admin_usage(
@@ -627,6 +755,23 @@ async def sync_openrouter_usage(
     start_day: dt_date,
     end_day: dt_date,
 ) -> list[DailyCostRecord]:
+    records, _account_level = await sync_openrouter_usage_with_scope(
+        api_key, http_client, start_day=start_day, end_day=end_day
+    )
+    return records
+
+
+async def sync_openrouter_usage_with_scope(
+    api_key: str,
+    http_client: httpx.AsyncClient,
+    *,
+    start_day: dt_date,
+    end_day: dt_date,
+) -> tuple[list[DailyCostRecord], bool]:
+    """回傳 (紀錄, 是否為帳號層級)。
+
+    /activity 回的是帳號層級的活動（True）；一般金鑰走 /auth/key 時只有這把金鑰自己的用量（False）。
+    """
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
@@ -684,7 +829,7 @@ async def sync_openrouter_usage(
                     cost_usd=round(max(0.0, cost), 6),
                 )
             )
-        return records
+        return records, True
 
     # Fallback for regular OpenRouter API keys without provisioning /activity access
     key_resp = await http_client.get(
@@ -714,7 +859,7 @@ async def sync_openrouter_usage(
             cached_tokens=0,
             cost_usd=round(max(0.0, daily_usd), 6),
         )
-    ]
+    ], False
 
 
 # ── Rich Deterministic Demo Mode Dataset (Zero Login Required) ──────────────
@@ -1187,6 +1332,17 @@ class CostService:
         except Exception:
             pass
 
+    async def _resolve_shared_scope(
+        self,
+        key: StoredCostApiKey,
+        scope: str,
+        resolver: Callable[[str, httpx.AsyncClient], Awaitable[BillingScope]],
+    ) -> BillingScope:
+        # 金鑰屬於哪個組織／帳號不會變，認出來一次之後就沿用，不必每次同步都再問上游。
+        if key.billing_scope == scope and key.billing_account_id:
+            return BillingScope(scope, key.billing_account_id)
+        return await resolver(key.api_key, self.http_client)
+
     async def _sync_single_key(
         self,
         key: StoredCostApiKey,
@@ -1201,6 +1357,9 @@ class CostService:
                 start_day=start_day,
                 end_day=end_day,
             )
+            billing = await self._resolve_shared_scope(
+                key, BILLING_SCOPE_ORGANIZATION, resolve_anthropic_billing_scope
+            )
         elif key.provider == "openai_org":
             records = await sync_openai_org_usage(
                 key.api_key,
@@ -1208,24 +1367,33 @@ class CostService:
                 start_day=start_day,
                 end_day=end_day,
             )
+            billing = await self._resolve_shared_scope(
+                key, BILLING_SCOPE_ORGANIZATION, resolve_openai_billing_scope
+            )
         elif key.provider == "openrouter":
-            records = await sync_openrouter_usage(
+            records, account_level = await sync_openrouter_usage_with_scope(
                 key.api_key,
                 self.http_client,
                 start_day=start_day,
                 end_day=end_day,
             )
+            if account_level:
+                billing = await self._resolve_shared_scope(
+                    key, BILLING_SCOPE_ACCOUNT, resolve_openrouter_billing_scope
+                )
+            else:
+                billing = BillingScope(BILLING_SCOPE_API_KEY, None)
         else:
             return 0
 
-        if records:
-            return self.db.upsert_daily_cost_records(
-                user_id=key.user_id,
-                key_id=key.id,
-                records=records,
-            )
-        self.db.mark_cost_key_sync_status(key.id, synced_at=int(time.time()), error=None)
-        return 0
+        # 帳單是組織／帳號層級時，同一個計費主體只記在一把金鑰底下，不照金鑰重複加總。
+        return self.db.store_synced_cost_records(
+            user_id=key.user_id,
+            key_id=key.id,
+            records=records,
+            billing_scope=billing.scope,
+            billing_account_id=billing.account_id,
+        )
 
     def get_summary_for_user(
         self,

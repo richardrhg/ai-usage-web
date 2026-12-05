@@ -77,6 +77,22 @@ class StoredCostApiKey:
     last_error: str | None
     created_at: int
     updated_at: int
+    # 這把金鑰回報的帳單屬於哪個範圍、哪個計費主體（同步時才知道，之前是 None）。
+    billing_scope: str | None = None
+    billing_account_id: str | None = None
+
+
+# 帳單來源的範圍：
+#   organization / account —— 上游回的是「整個組織／帳號」的帳，同一個計費主體綁幾把金鑰都只能算一次
+#   api_key —— 上游回的是「這把金鑰自己」的用量，各把金鑰各自計
+BILLING_SCOPE_ORGANIZATION = "organization"
+BILLING_SCOPE_ACCOUNT = "account"
+BILLING_SCOPE_API_KEY = "api_key"
+SHARED_BILLING_SCOPES = (BILLING_SCOPE_ORGANIZATION, BILLING_SCOPE_ACCOUNT)
+
+
+class DuplicateCostApiKeyError(ValueError):
+    """同一位使用者重複綁定同一把金鑰。"""
 
 
 @dataclass(frozen=True)
@@ -298,7 +314,9 @@ class Database:
                     last_synced_at INTEGER,
                     last_error TEXT,
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    billing_scope TEXT,
+                    billing_account_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_cost_keys_user ON cost_api_keys(user_id);
                 CREATE INDEX IF NOT EXISTS idx_cost_keys_hash ON cost_api_keys(key_hash);
@@ -348,6 +366,13 @@ class Database:
                     ON cost_budget_alerts(user_id, year_month);
                 """
             )
+            # 既有資料庫補上「帳單範圍」欄位（CREATE TABLE IF NOT EXISTS 不會改舊表）。
+            key_columns = {
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(cost_api_keys)")
+            }
+            for column in ("billing_scope", "billing_account_id"):
+                if column not in key_columns:
+                    conn.execute(f"ALTER TABLE cost_api_keys ADD COLUMN {column} TEXT")
 
     # ── Users & Sessions ────────────────────────────────────────────────────
     def count_users(self) -> int:
@@ -1181,6 +1206,13 @@ class Database:
         encrypted = self.cipher.encrypt_json({"api_key": cleaned_key})
 
         with self._conn() as conn:
+            # 同一把金鑰綁兩次，兩筆都會同步到同一份帳單而重複計費，直接擋掉。
+            duplicate = conn.execute(
+                "SELECT id FROM cost_api_keys WHERE user_id = ? AND provider = ? AND key_hash = ?",
+                (user_id, provider, khash),
+            ).fetchone()
+            if duplicate is not None:
+                raise DuplicateCostApiKeyError("這把金鑰已經綁定過了")
             cur = conn.execute(
                 """
                 INSERT INTO cost_api_keys (
@@ -1249,6 +1281,14 @@ class Database:
                     last_error=str(row["last_error"]) if row["last_error"] is not None else None,
                     created_at=int(row["created_at"]),
                     updated_at=int(row["updated_at"]),
+                    billing_scope=(
+                        str(row["billing_scope"]) if row["billing_scope"] is not None else None
+                    ),
+                    billing_account_id=(
+                        str(row["billing_account_id"])
+                        if row["billing_account_id"] is not None
+                        else None
+                    ),
                 )
             )
         return out
@@ -1317,11 +1357,118 @@ class Database:
 
     def delete_cost_api_key(self, user_id: int, key_id: int) -> bool:
         with self._conn() as conn:
+            # 這把金鑰若是某個組織／帳號帳單的「記帳金鑰」，刪掉它時把帳交給同一計費主體的
+            # 下一把金鑰，不然帳單會跟著金鑰一起消失，要等下次同步才回來。
+            successor = self._shared_billing_owner(conn, user_id, key_id, exclude_self=True)
+            owner = self._shared_billing_owner(conn, user_id, key_id)
+            if successor is not None and owner == key_id:
+                conn.execute(
+                    "UPDATE OR REPLACE cost_daily_usage SET key_id = ? WHERE user_id = ? AND key_id = ?",
+                    (successor, user_id, key_id),
+                )
             cur = conn.execute(
                 "DELETE FROM cost_api_keys WHERE id = ? AND user_id = ?",
                 (key_id, user_id),
             )
             return cur.rowcount > 0
+
+    # ── Billing Scope: Organization／Account 帳單只記在一把金鑰底下 ───────────
+    def _shared_billing_owner(
+        self,
+        conn: sqlite3.Connection,
+        user_id: int,
+        key_id: int,
+        *,
+        exclude_self: bool = False,
+    ) -> int | None:
+        """同一計費主體（同平台、同範圍、同組織／帳號 ID）裡負責記帳的金鑰：id 最小的那把。
+
+        這把金鑰的帳單範圍不是 organization／account，或還不知道計費主體時回 None
+        （代表它的帳只屬於自己）。exclude_self=True 用來找「除了自己以外」的接手者。
+        """
+        row = conn.execute(
+            """
+            SELECT MIN(o.id) AS owner_id
+            FROM cost_api_keys k
+            JOIN cost_api_keys o
+              ON o.user_id = k.user_id
+             AND o.provider = k.provider
+             AND o.billing_scope = k.billing_scope
+             AND o.billing_account_id = k.billing_account_id
+             AND o.enabled = 1
+            WHERE k.id = ? AND k.user_id = ?
+              AND k.billing_scope IN ('organization', 'account')
+              AND k.billing_account_id IS NOT NULL
+              AND (? = 0 OR o.id != k.id)
+            """,
+            (key_id, user_id, 1 if exclude_self else 0),
+        ).fetchone()
+        return int(row["owner_id"]) if row and row["owner_id"] is not None else None
+
+    def _drop_duplicate_shared_billing_rows(self, conn: sqlite3.Connection, user_id: int) -> int:
+        """刪掉「非記帳金鑰」底下的組織／帳號帳單，讓同一份帳只留一份。"""
+        cur = conn.execute(
+            """
+            DELETE FROM cost_daily_usage
+            WHERE user_id = ?
+              AND key_id IN (
+                SELECT k.id
+                FROM cost_api_keys k
+                WHERE k.user_id = ?
+                  AND k.billing_scope IN ('organization', 'account')
+                  AND k.billing_account_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM cost_api_keys o
+                    WHERE o.user_id = k.user_id
+                      AND o.provider = k.provider
+                      AND o.billing_scope = k.billing_scope
+                      AND o.billing_account_id = k.billing_account_id
+                      AND o.enabled = 1
+                      AND o.id < k.id
+                  )
+              )
+            """,
+            (user_id, user_id),
+        )
+        return int(cur.rowcount)
+
+    def store_synced_cost_records(
+        self,
+        *,
+        user_id: int,
+        key_id: int,
+        records: Sequence[DailyCostRecord],
+        billing_scope: str,
+        billing_account_id: str | None,
+    ) -> int:
+        """寫入一把金鑰從上游同步回來的帳單，並依帳單範圍避免重複計費。
+
+        billing_scope 是 organization／account 而且知道計費主體時，同一計費主體的帳只記在
+        id 最小的那把金鑰底下：其他金鑰同步回來的是同一份帳，不寫入，舊的重複資料也一併清掉。
+        回傳實際寫入的筆數（不是記帳金鑰時為 0）。
+        """
+        now = int(time.time())
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE cost_api_keys
+                SET billing_scope = ?, billing_account_id = ?, updated_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (billing_scope, billing_account_id, now, key_id, user_id),
+            )
+            owner = self._shared_billing_owner(conn, user_id, key_id)
+            written = 0
+            if owner is None or owner == key_id:
+                written = self._write_daily_cost_rows(
+                    conn, user_id=user_id, key_id=key_id, records=records, now=now
+                )
+            self._drop_duplicate_shared_billing_rows(conn, user_id)
+            conn.execute(
+                "UPDATE cost_api_keys SET last_synced_at = ?, last_error = NULL, updated_at = ? WHERE id = ? AND user_id = ?",
+                (now, now, key_id, user_id),
+            )
+        return written
 
     def mark_cost_key_sync_status(
         self,
@@ -1421,6 +1568,28 @@ class Database:
     ) -> int:
         if not records:
             return 0
+        now = int(time.time())
+        with self._conn() as conn:
+            written = self._write_daily_cost_rows(
+                conn, user_id=user_id, key_id=key_id, records=records, now=now
+            )
+            conn.execute(
+                "UPDATE cost_api_keys SET last_synced_at = ?, last_error = NULL, updated_at = ? WHERE id = ? AND user_id = ?",
+                (now, now, key_id, user_id),
+            )
+        return written
+
+    def _write_daily_cost_rows(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        user_id: int,
+        key_id: int,
+        records: Sequence[DailyCostRecord],
+        now: int,
+    ) -> int:
+        if not records:
+            return 0
 
         # Coalesce multiple line-items on the same (usage_date, provider, model) within a batch
         merged: dict[tuple[str, str, str], tuple[int, int, int, float]] = {}
@@ -1446,7 +1615,6 @@ class Database:
                     round(prev[3] + max(0.0, float(rec.cost_usd)), 6),
                 )
 
-        now = int(time.time())
         params = [
             (
                 user_id,
@@ -1462,27 +1630,22 @@ class Database:
             )
             for (udate, prov, model), (inp, outp, cached, cost) in merged.items()
         ]
-        with self._conn() as conn:
-            conn.executemany(
-                """
-                INSERT INTO cost_daily_usage (
-                    user_id, key_id, usage_date, provider, model,
-                    input_tokens, output_tokens, cached_tokens, cost_usd, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, key_id, usage_date, provider, model) DO UPDATE SET
-                    input_tokens = excluded.input_tokens,
-                    output_tokens = excluded.output_tokens,
-                    cached_tokens = excluded.cached_tokens,
-                    cost_usd = excluded.cost_usd,
-                    updated_at = excluded.updated_at
-                """,
-                params,
+        conn.executemany(
+            """
+            INSERT INTO cost_daily_usage (
+                user_id, key_id, usage_date, provider, model,
+                input_tokens, output_tokens, cached_tokens, cost_usd, updated_at
             )
-            conn.execute(
-                "UPDATE cost_api_keys SET last_synced_at = ?, last_error = NULL, updated_at = ? WHERE id = ? AND user_id = ?",
-                (now, now, key_id, user_id),
-            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, key_id, usage_date, provider, model) DO UPDATE SET
+                input_tokens = excluded.input_tokens,
+                output_tokens = excluded.output_tokens,
+                cached_tokens = excluded.cached_tokens,
+                cost_usd = excluded.cost_usd,
+                updated_at = excluded.updated_at
+            """,
+            params,
+        )
         return len(params)
 
     def query_cost_summary(

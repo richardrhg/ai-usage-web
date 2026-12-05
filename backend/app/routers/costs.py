@@ -9,7 +9,7 @@ from ..cost_service import (
     build_demo_cost_drilldown,
     build_demo_cost_summary,
 )
-from ..database import Database
+from ..database import Database, DuplicateCostApiKeyError
 from ..deps import get_cost_service, get_current_user, get_db, get_optional_user
 from ..schemas import (
     CostApiKeyCreateRequest,
@@ -159,12 +159,18 @@ async def create_cost_key(
     user: dict[str, Any] = Depends(get_current_user),
     db: Database = Depends(get_db),
 ) -> CostApiKeyCreateResponse:
-    key_out, generated_secret = db.create_cost_api_key(
-        user_id=int(user["id"]),
-        provider=payload.provider,
-        label=payload.label,
-        raw_api_key=payload.api_key,
-    )
+    try:
+        key_out, generated_secret = db.create_cost_api_key(
+            user_id=int(user["id"]),
+            provider=payload.provider,
+            label=payload.label,
+            raw_api_key=payload.api_key,
+        )
+    except DuplicateCostApiKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     return CostApiKeyCreateResponse(
         key=key_out,
         generated_secret=generated_secret,
