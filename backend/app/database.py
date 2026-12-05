@@ -674,20 +674,28 @@ class Database:
                 )
             return cur.rowcount > 0
 
-    def list_user_snapshots(self, user_id: int) -> tuple[dict[ProviderId, ProviderUsageOut], int | None]:
+    def list_user_snapshots_with_times(
+        self, user_id: int
+    ) -> dict[ProviderId, tuple[ProviderUsageOut, int]]:
+        """每個平台的快取快照，連同它實際向上游取得的時間（fetched_at）。"""
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT provider, payload_json, fetched_at FROM usage_snapshots WHERE user_id = ?",
                 (user_id,),
             ).fetchall()
-        snapshots: dict[ProviderId, ProviderUsageOut] = {}
-        latest_fetched: int | None = None
+        out: dict[ProviderId, tuple[ProviderUsageOut, int]] = {}
         for row in rows:
             provider: ProviderId = row["provider"]
-            snapshots[provider] = ProviderUsageOut.model_validate_json(str(row["payload_json"]))
-            ts = int(row["fetched_at"])
-            if latest_fetched is None or ts > latest_fetched:
-                latest_fetched = ts
+            out[provider] = (
+                ProviderUsageOut.model_validate_json(str(row["payload_json"])),
+                int(row["fetched_at"]),
+            )
+        return out
+
+    def list_user_snapshots(self, user_id: int) -> tuple[dict[ProviderId, ProviderUsageOut], int | None]:
+        rows = self.list_user_snapshots_with_times(user_id)
+        snapshots: dict[ProviderId, ProviderUsageOut] = {pid: usage for pid, (usage, _) in rows.items()}
+        latest_fetched = max((ts for _, ts in rows.values()), default=None)
         return snapshots, latest_fetched
 
     # ── Time-Series Usage History (Indexed, Spacing-Limited & Auto-Pruned) ──
