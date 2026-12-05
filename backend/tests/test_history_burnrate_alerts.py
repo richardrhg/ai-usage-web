@@ -254,6 +254,8 @@ def test_refresh_query_cooldown_webhook_deduplication_and_reauth_alerts(tmp_path
             enable_background_poller=False,
             refresh_cooldown_seconds=30,
             history_min_interval_seconds=0,
+            # 測試走 http://testserver，Secure Cookie 不會被帶回來，所以明確關掉。
+            cookie_secure=False,
         )
         app = create_app(
             cfg,
