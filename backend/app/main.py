@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import Settings, load_settings
 from .crypto import CredentialCipher
 from .database import Database
+from .rate_limit import AuthRateLimiter
 from .routers import auth, oauth, usage
 from .usage_service import UsageService
 
@@ -48,6 +49,7 @@ def create_app(
         app.state.db = db
         app.state.http_client = http_client
         app.state.usage_service = svc
+        app.state.auth_limiter = AuthRateLimiter.from_settings(cfg)
 
         poller_task: asyncio.Task[None] | None = None
         if cfg.enable_background_poller:

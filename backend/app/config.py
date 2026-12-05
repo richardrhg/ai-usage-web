@@ -37,8 +37,15 @@ class Settings:
     proactive_refresh_buffer_seconds: int = 300
     session_ttl_seconds: int = 30 * 86400
     cookie_name: str = "ai_usage_session"
-    cookie_secure: bool = False
-    allow_registration: bool = True
+    # 安全預設：Cookie 只走 HTTPS、不開放公開註冊（全新部署的第一個帳號例外）。
+    cookie_secure: bool = True
+    allow_registration: bool = False
+    # 登入失敗限流：同一帳號名稱在視窗內最多失敗幾次（同一來源 IP 的門檻是 3 倍）。
+    login_max_failures: int = 10
+    login_failure_window_seconds: int = 600
+    # 註冊限流：同一來源 IP 在視窗內最多嘗試建立幾個帳號。
+    register_max_attempts: int = 5
+    register_window_seconds: int = 3600
     enable_background_poller: bool = True
     frontend_dist_dir: Path = REPO_ROOT / "frontend" / "dist"
     claude_client_id: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -61,9 +68,17 @@ def load_settings() -> Settings:
             60, int(os.environ.get("PROACTIVE_REFRESH_BUFFER_SECONDS", "300"))
         ),
         session_ttl_seconds=max(3600, int(os.environ.get("SESSION_TTL_SECONDS", str(30 * 86400)))),
-        cookie_secure=os.environ.get("COOKIE_SECURE", "0").strip().lower() in {"1", "true", "yes"},
-        allow_registration=os.environ.get("ALLOW_REGISTRATION", "1").strip().lower()
+        # 沒設定或值看不懂時一律採安全的那一邊：Cookie 加 Secure、註冊關閉。
+        cookie_secure=os.environ.get("COOKIE_SECURE", "1").strip().lower()
         not in {"0", "false", "no"},
+        allow_registration=os.environ.get("ALLOW_REGISTRATION", "0").strip().lower()
+        in {"1", "true", "yes"},
+        login_max_failures=max(0, int(os.environ.get("LOGIN_MAX_FAILURES", "10"))),
+        login_failure_window_seconds=max(
+            1, int(os.environ.get("LOGIN_FAILURE_WINDOW_SECONDS", "600"))
+        ),
+        register_max_attempts=max(0, int(os.environ.get("REGISTER_MAX_ATTEMPTS", "5"))),
+        register_window_seconds=max(1, int(os.environ.get("REGISTER_WINDOW_SECONDS", "3600"))),
         enable_background_poller=os.environ.get("ENABLE_BACKGROUND_POLLER", "1").strip().lower()
         not in {"0", "false", "no"},
         claude_client_id=os.environ.get(
