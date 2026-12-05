@@ -25,7 +25,12 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-啟動後開啟 `http://你的伺服器位址:8080`（若掛在 HTTPS 反向代理後方，請將 `.env` 內的 `COOKIE_SECURE=1` 開啟；私人團隊註冊完畢後可設 `ALLOW_REGISTRATION=0` 關閉公開註冊）。
+預設值以「放在 HTTPS 反向代理後面」為前提，不改任何設定就是安全的那一邊：
+
+- **只綁主機的 `127.0.0.1:8080`**：外面連不到容器，請用 Caddy、nginx 或 Cloudflare Tunnel 之類的 HTTPS 反向代理轉發到 `http://127.0.0.1:8080`。要讓容器直接對外（例如可信任的內網）才設 `BIND_ADDRESS=0.0.0.0`。
+- **`COOKIE_SECURE=1`**：登入 Cookie 只在 HTTPS 傳送。只有在可信任的內網用純 HTTP 連線時才改成 `0`，否則瀏覽器會丟掉 Cookie，看起來像登入後馬上又被登出。
+- **`ALLOW_REGISTRATION=0`**：不開放公開註冊。全新部署的**第一個帳號**可以直接在網頁上註冊，建好之後註冊入口就會關閉；要讓團隊成員加入時暫時設 `ALLOW_REGISTRATION=1`，註冊完再改回 `0`。請在對外開放之前先把第一個帳號建好。
+- **登入／註冊限流**：同一帳號 10 分鐘內登入失敗 10 次（同一來源 IP 30 次）、同一來源 IP 每小時註冊 5 次後會回 `429`。掛在反向代理後面時請設定 `FORWARDED_ALLOW_IPS`（見 `.env.example`），限流才分得出不同來源的 IP。
 
 ---
 
@@ -38,6 +43,8 @@ pip install -r backend/requirements.txt
 cd backend
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
+
+本機開發走純 HTTP：若瀏覽器沒有保存登入狀態，啟動前先設環境變數 `COOKIE_SECURE=0`；要測試多個帳號再設 `ALLOW_REGISTRATION=1`。
 
 ### 2. 啟動前端開發伺服器（預設 `http://127.0.0.1:5173`，自動代理 `/api`）
 

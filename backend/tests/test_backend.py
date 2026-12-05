@@ -246,6 +246,9 @@ def _make_settings(tmp_path: Path, *, cooldown: int = 30) -> Settings:
         secret_key="unit-test-secret-key-xyz",
         enable_background_poller=False,
         refresh_cooldown_seconds=cooldown,
+        # 測試走 http://testserver 並註冊多個帳號，所以明確關掉這兩個安全預設。
+        cookie_secure=False,
+        allow_registration=True,
         gemini_client_id="test-gemini-client-id",
         gemini_client_secret="test-gemini-client-secret",
     )

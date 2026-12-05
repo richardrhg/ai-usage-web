@@ -248,6 +248,9 @@ def test_cost_keys_encryption_ingest_sync_cooldown_drilldown_and_demo(tmp_path: 
             secret_key="costs-e2e-secret",
             enable_background_poller=False,
             refresh_cooldown_seconds=30,
+            # 測試走 http://testserver 並註冊第二個帳號，所以明確關掉這兩個安全預設。
+            cookie_secure=False,
+            allow_registration=True,
         )
         app = create_app(
             cfg,
@@ -483,6 +486,7 @@ def test_monthly_budget_webhook_alerts_deduplicate_by_year_month_and_threshold(
             db_path=tmp_path / "budget_alerts.db",
             secret_key="budget-alerts-secret",
             enable_background_poller=False,
+            cookie_secure=False,
         )
         app = create_app(
             cfg,

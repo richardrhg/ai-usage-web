@@ -426,7 +426,7 @@ class UsageService:
             usage = enrich_provider_with_history(
                 usage,
                 user_history.get(provider, {}),
-                now=now,
+                observed_at=now,
             )
 
         if not self.db.upsert_usage_snapshot(
@@ -480,14 +480,15 @@ class UsageService:
 
     async def get_dashboard_for_user(self, user_id: int) -> DashboardUsageResponse:
         creds = self.db.list_user_credentials(user_id)
-        snapshots, fetched_at = self.db.list_user_snapshots(user_id)
+        snapshots = self.db.list_user_snapshots_with_times(user_id)
 
         missing = [pid for pid in PROVIDER_ORDER if pid in creds and pid not in snapshots]
         if missing:
             await asyncio.gather(*(self.fetch_and_store_provider(user_id, pid) for pid in missing))
             creds = self.db.list_user_credentials(user_id)
-            snapshots, fetched_at = self.db.list_user_snapshots(user_id)
+            snapshots = self.db.list_user_snapshots_with_times(user_id)
 
+        fetched_at = max((ts for _, ts in snapshots.values()), default=None)
         now = int(time.time())
         history_by_provider = (
             self.db.list_user_history_since(user_id, now - 86400) if creds else {}
@@ -496,11 +497,13 @@ class UsageService:
         providers_out: list[ProviderUsageOut] = []
         for pid in PROVIDER_ORDER:
             if pid in creds and pid in snapshots:
+                snapshot, snapshot_fetched_at = snapshots[pid]
                 providers_out.append(
                     enrich_provider_with_history(
-                        snapshots[pid],
+                        snapshot,
                         history_by_provider.get(pid, {}),
-                        now=now,
+                        # 快取的快照是 snapshot_fetched_at 那一刻讀到的數值，不是現在的新觀測值。
+                        observed_at=snapshot_fetched_at,
                     )
                 )
 

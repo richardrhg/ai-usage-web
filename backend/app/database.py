@@ -350,13 +350,34 @@ class Database:
             )
 
     # ── Users & Sessions ────────────────────────────────────────────────────
-    def create_user(self, username: str, password_hash: str) -> dict[str, Any]:
+    def count_users(self) -> int:
+        with self._conn() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+    def create_user(
+        self, username: str, password_hash: str, *, only_if_no_users: bool = False
+    ) -> dict[str, Any] | None:
+        """建立帳號。only_if_no_users=True 時只有在「還沒有任何帳號」才會建立，
+
+        檢查與寫入是同一句 SQL，兩個人同時搶第一個帳號也只會成功一個；沒建立就回 None。
+        """
         now = int(time.time())
         with self._conn() as conn:
-            cur = conn.execute(
-                "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)",
-                (username.strip(), password_hash, now),
-            )
+            if only_if_no_users:
+                cur = conn.execute(
+                    """
+                    INSERT INTO users (username, password_hash, created_at)
+                    SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)
+                    """,
+                    (username.strip(), password_hash, now),
+                )
+                if cur.rowcount == 0:
+                    return None
+            else:
+                cur = conn.execute(
+                    "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)",
+                    (username.strip(), password_hash, now),
+                )
             return {"id": int(cur.lastrowid), "username": username.strip(), "created_at": now}
 
     def get_user_by_username(self, username: str) -> sqlite3.Row | None:
@@ -434,6 +455,40 @@ class Database:
         refresh_status: RefreshStatus = "ok",
         refresh_error: str | None = None,
     ) -> StoredCredential:
+        with self._conn() as conn:
+            return self._write_credential(
+                conn,
+                user_id=user_id,
+                provider=provider,
+                access_token=access_token,
+                refresh_token=refresh_token,
+                id_token=id_token,
+                account_id=account_id,
+                project_id=project_id,
+                account_label=account_label,
+                expires_at=expires_at,
+                last_refreshed_at=last_refreshed_at,
+                refresh_status=refresh_status,
+                refresh_error=refresh_error,
+            )
+
+    def _write_credential(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        user_id: int,
+        provider: ProviderId,
+        access_token: str,
+        refresh_token: str | None,
+        id_token: str | None,
+        account_id: str | None,
+        project_id: str | None,
+        account_label: str | None,
+        expires_at: int | None,
+        last_refreshed_at: int | None,
+        refresh_status: RefreshStatus,
+        refresh_error: str | None,
+    ) -> StoredCredential:
         now = int(time.time())
         encrypted = self.cipher.encrypt_json(
             {
@@ -444,41 +499,87 @@ class Database:
                 "project_id": project_id,
             }
         )
-        with self._conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO provider_credentials (
-                    user_id, provider, encrypted_payload, account_label,
-                    expires_at, last_refreshed_at, refresh_status, refresh_error, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, provider) DO UPDATE SET
-                    encrypted_payload = excluded.encrypted_payload,
-                    account_label = excluded.account_label,
-                    expires_at = excluded.expires_at,
-                    last_refreshed_at = excluded.last_refreshed_at,
-                    refresh_status = excluded.refresh_status,
-                    refresh_error = excluded.refresh_error,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    provider,
-                    encrypted,
-                    account_label,
-                    expires_at,
-                    last_refreshed_at,
-                    refresh_status,
-                    refresh_error,
-                    now,
-                ),
+        conn.execute(
+            """
+            INSERT INTO provider_credentials (
+                user_id, provider, encrypted_payload, account_label,
+                expires_at, last_refreshed_at, refresh_status, refresh_error, updated_at
             )
-            row = conn.execute(
-                "SELECT * FROM provider_credentials WHERE user_id = ? AND provider = ?",
-                (user_id, provider),
-            ).fetchone()
-            assert row is not None
-            return self._row_to_credential(row)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, provider) DO UPDATE SET
+                encrypted_payload = excluded.encrypted_payload,
+                account_label = excluded.account_label,
+                expires_at = excluded.expires_at,
+                last_refreshed_at = excluded.last_refreshed_at,
+                refresh_status = excluded.refresh_status,
+                refresh_error = excluded.refresh_error,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                provider,
+                encrypted,
+                account_label,
+                expires_at,
+                last_refreshed_at,
+                refresh_status,
+                refresh_error,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM provider_credentials WHERE user_id = ? AND provider = ?",
+            (user_id, provider),
+        ).fetchone()
+        assert row is not None
+        return self._row_to_credential(row)
+
+    def complete_oauth_binding(
+        self,
+        *,
+        state_id: str,
+        user_id: int,
+        provider: ProviderId,
+        access_token: str,
+        refresh_token: str | None,
+        id_token: str | None = None,
+        account_id: str | None = None,
+        project_id: str | None = None,
+        account_label: str | None = None,
+        expires_at: int | None = None,
+        last_refreshed_at: int | None = None,
+    ) -> StoredCredential | None:
+        """在同一個交易裡「消耗授權階段」並寫入新憑證。
+
+        向外部平台換 Token 要等網路，這段時間使用者可能已經重新開始綁定、完成另一次綁定
+        或中斷連結（三者都會刪掉這筆授權階段）。只有這筆授權階段還在才寫入憑證；
+        已經不在就回 None，呼叫端要丟掉剛換到的 Token，不能蓋掉現有憑證。
+        """
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM oauth_pending_states
+                WHERE state_id = ? AND user_id = ? AND provider = ?
+                """,
+                (state_id, user_id, provider),
+            )
+            if cur.rowcount == 0:
+                return None
+            return self._write_credential(
+                conn,
+                user_id=user_id,
+                provider=provider,
+                access_token=access_token,
+                refresh_token=refresh_token,
+                id_token=id_token,
+                account_id=account_id,
+                project_id=project_id,
+                account_label=account_label,
+                expires_at=expires_at,
+                last_refreshed_at=last_refreshed_at,
+                refresh_status="ok",
+                refresh_error=None,
+            )
 
     def update_refreshed_credential(
         self,
@@ -632,6 +733,11 @@ class Database:
                 "DELETE FROM usage_history WHERE user_id = ? AND provider = ?",
                 (user_id, provider),
             )
+            # 中斷連結同時作廢還沒完成的綁定流程，避免它晚一步完成又把帳號連回來。
+            conn.execute(
+                "DELETE FROM oauth_pending_states WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
             return cur.rowcount > 0
 
     # ── Pending OAuth States ────────────────────────────────────────────────
@@ -649,6 +755,12 @@ class Database:
         encrypted = self.cipher.encrypt_json(flow_data)
         with self._conn() as conn:
             conn.execute("DELETE FROM oauth_pending_states WHERE expires_at <= ?", (now,))
+            # 同一位使用者對同一個平台只保留最新一次綁定流程：重新開始綁定就讓先前
+            # 還沒完成的流程失效，較舊的流程即使比較晚完成也寫不進憑證。
+            conn.execute(
+                "DELETE FROM oauth_pending_states WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
             conn.execute(
                 """
                 INSERT INTO oauth_pending_states (
@@ -744,20 +856,28 @@ class Database:
                 )
             return cur.rowcount > 0
 
-    def list_user_snapshots(self, user_id: int) -> tuple[dict[ProviderId, ProviderUsageOut], int | None]:
+    def list_user_snapshots_with_times(
+        self, user_id: int
+    ) -> dict[ProviderId, tuple[ProviderUsageOut, int]]:
+        """每個平台的快取快照，連同它實際向上游取得的時間（fetched_at）。"""
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT provider, payload_json, fetched_at FROM usage_snapshots WHERE user_id = ?",
                 (user_id,),
             ).fetchall()
-        snapshots: dict[ProviderId, ProviderUsageOut] = {}
-        latest_fetched: int | None = None
+        out: dict[ProviderId, tuple[ProviderUsageOut, int]] = {}
         for row in rows:
             provider: ProviderId = row["provider"]
-            snapshots[provider] = ProviderUsageOut.model_validate_json(str(row["payload_json"]))
-            ts = int(row["fetched_at"])
-            if latest_fetched is None or ts > latest_fetched:
-                latest_fetched = ts
+            out[provider] = (
+                ProviderUsageOut.model_validate_json(str(row["payload_json"])),
+                int(row["fetched_at"]),
+            )
+        return out
+
+    def list_user_snapshots(self, user_id: int) -> tuple[dict[ProviderId, ProviderUsageOut], int | None]:
+        rows = self.list_user_snapshots_with_times(user_id)
+        snapshots: dict[ProviderId, ProviderUsageOut] = {pid: usage for pid, (usage, _) in rows.items()}
+        latest_fetched = max((ts for _, ts in rows.values()), default=None)
         return snapshots, latest_fetched
 
     # ── Time-Series Usage History (Indexed, Spacing-Limited & Auto-Pruned) ──

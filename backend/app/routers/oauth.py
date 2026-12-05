@@ -24,6 +24,9 @@ from ..usage_service import UsageService
 
 router = APIRouter(prefix="/api/oauth", tags=["oauth"])
 
+# 換 Token 的等待期間，這次綁定被較新的綁定、中斷連結或逾時取代時回給前端的訊息。
+SUPERSEDED_FLOW_DETAIL = "這次授權已失效（已重新開始綁定、已中斷連結或已逾時），原有連結未變更，請重新點擊連結"
+
 
 @router.post(
     "/{provider}/start",
@@ -158,8 +161,8 @@ async def complete_code_oauth(
             detail=str(exc),
         ) from exc
 
-    now = int(time.time())
-    db.upsert_credential(
+    stored = db.complete_oauth_binding(
+        state_id=flow.state_id,
         user_id=user_id,
         provider=provider,
         access_token=tokens.access_token,
@@ -169,11 +172,13 @@ async def complete_code_oauth(
         project_id=tokens.project_id,
         account_label=tokens.account_label,
         expires_at=tokens.expires_at,
-        last_refreshed_at=now,
-        refresh_status="ok",
-        refresh_error=None,
+        last_refreshed_at=int(time.time()),
     )
-    db.delete_oauth_state(flow.state_id)
+    if stored is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=SUPERSEDED_FLOW_DETAIL,
+        )
     await svc.fetch_and_store_provider(user_id, provider)
 
     return OAuthFlowStatusResponse(
@@ -220,8 +225,8 @@ async def poll_codex_device(
     if tokens is None:
         return OAuthFlowStatusResponse(provider="codex", status="pending")
 
-    now = int(time.time())
-    db.upsert_credential(
+    stored = db.complete_oauth_binding(
+        state_id=flow.state_id,
         user_id=user_id,
         provider="codex",
         access_token=tokens.access_token,
@@ -231,11 +236,14 @@ async def poll_codex_device(
         project_id=tokens.project_id,
         account_label=tokens.account_label,
         expires_at=tokens.expires_at,
-        last_refreshed_at=now,
-        refresh_status="ok",
-        refresh_error=None,
+        last_refreshed_at=int(time.time()),
     )
-    db.delete_oauth_state(flow.state_id)
+    if stored is None:
+        return OAuthFlowStatusResponse(
+            provider="codex",
+            status="failed",
+            error=SUPERSEDED_FLOW_DETAIL,
+        )
     await svc.fetch_and_store_provider(user_id, "codex")
 
     return OAuthFlowStatusResponse(

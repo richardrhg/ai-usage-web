@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, Request, status
 from .cost_service import CostService
 from .crypto import hash_session_token
 from .database import Database
+from .rate_limit import AuthRateLimiter
 from .usage_service import UsageService
 
 
@@ -20,6 +21,10 @@ def get_usage_service(request: Request) -> UsageService:
 
 def get_cost_service(request: Request) -> CostService:
     return request.app.state.cost_service
+
+
+def get_auth_limiter(request: Request) -> AuthRateLimiter:
+    return request.app.state.auth_limiter
 
 
 def get_optional_user(

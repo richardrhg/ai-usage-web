@@ -210,9 +210,15 @@ def enrich_provider_with_history(
     usage: ProviderUsageOut,
     history_by_window: dict[str, list[HistorySample]],
     *,
-    now: int,
+    observed_at: int,
     max_sparkline_points: int = 24,
 ) -> ProviderUsageOut:
+    """用歷史樣本替 usage 補上趨勢、燃燒率與耗盡預測。
+
+    observed_at 是這份 usage「實際向上游讀到」的時間：剛抓回來的資料傳抓取當下；
+    從快取讀出來的快照要傳快照的 fetched_at，不能傳「現在」——否則舊數值會被當成
+    現在的新樣本接在歷史序列後面，燃燒率被壓低、耗盡時間被往後推。
+    """
     if not usage.ok or not usage.windows:
         return usage
 
@@ -225,10 +231,10 @@ def enrich_provider_with_history(
     for idx, win in enumerate(usage.windows):
         wkey = make_window_key(win)
         samples = list(history_by_window.get(wkey) or [])
-        if not samples or samples[-1].recorded_at < now:
+        if not samples or samples[-1].recorded_at < observed_at:
             samples.append(
                 HistorySample(
-                    recorded_at=now,
+                    recorded_at=observed_at,
                     percent=win.percent,
                     reset_epoch=win.reset_epoch,
                 )
@@ -238,7 +244,7 @@ def enrich_provider_with_history(
             samples,
             current_percent=win.percent,
             reset_epoch=win.reset_epoch,
-            now=now,
+            now=observed_at,
         )
 
         if idx == 0:
